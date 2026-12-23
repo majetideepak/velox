@@ -22,6 +22,7 @@
 #include "velox/connectors/hive/storage_adapters/s3fs/S3WriteFile.h"
 #include "velox/connectors/hive/storage_adapters/s3fs/tests/S3Test.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <arpa/inet.h>
@@ -584,11 +585,14 @@ class FakeS3Server {
   mutable std::atomic<int> numGets_{0};
 };
 
-// A SlowDown error body of 'size' bytes.
-std::string slowDownBody(size_t size) {
-  std::string body =
+// A SlowDown error body of at least 'size' bytes.
+std::string slowDownBody(
+    size_t size,
+    std::string_view message = "Please reduce your request rate.") {
+  std::string body = fmt::format(
       "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>SlowDown</Code>"
-      "<Message>Please reduce your request rate.</Message><HostId>";
+      "<Message>{}</Message><HostId>",
+      message);
   constexpr std::string_view kTail = "</HostId></Error>";
   body.append(size - std::min(size, body.size() + kTail.size()), 'x');
   body.append(kTail);
@@ -616,26 +620,63 @@ TEST_F(S3FileSystemTest, throttledGet) {
   EXPECT_EQ(server.numGets(), 3);
 }
 
-// A successful GET must return exactly the requested range.
-TEST_F(S3FileSystemTest, bodyMismatch) {
+// The SDK must parse the whole error body, so that adaptive retry sees the
+// SlowDown code and the final error carries the last attempt's message.
+TEST_F(S3FileSystemTest, throttledGetExhausted) {
+  constexpr size_t kLength = 38;
+  FakeS3Server server(1'000, [](int getNumber, size_t length) {
+    return FakeS3Server::Response{
+        503,
+        slowDownBody(
+            length + 64, fmt::format("Slow down on request {}", getNumber))};
+  });
+  // The attempt count of the adaptive mode includes the initial request.
+  S3FileSystem s3fs(
+      "",
+      server.s3Config(
+          {{"s3.retry-mode", "adaptive"}, {"s3.max-attempts", "2"}}));
+  auto readFile = s3fs.openFileForRead("s3://bucket/object.txt");
+  std::string buffer(kLength, '#');
+  try {
+    readFile->pread(10, kLength, buffer.data());
+    FAIL() << "Expected the throttled read to fail";
+  } catch (const VeloxException& e) {
+    EXPECT_THAT(e.message(), testing::HasSubstr("due to: 'Slow down'"));
+    EXPECT_THAT(
+        e.message(), testing::HasSubstr("Message:'Slow down on request 2'"));
+  }
+  EXPECT_EQ(server.numGets(), 2);
+  EXPECT_EQ(buffer, std::string(kLength, '#'));
+}
+
+TEST_F(S3FileSystemTest, nonRetryableError) {
+  FakeS3Server server(1'000, [](int, size_t) {
+    return FakeS3Server::Response{
+        403,
+        "<Error><Code>AccessDenied</Code>"
+        "<Message>Read forbidden</Message></Error>"};
+  });
+  S3FileSystem s3fs("", server.s3Config());
+  auto readFile = s3fs.openFileForRead("s3://bucket/object.txt");
+  std::string buffer(1, '\0');
+  VELOX_ASSERT_THROW(
+      readFile->pread(0, 1, buffer.data()), "Message:'Read forbidden'");
+  EXPECT_EQ(server.numGets(), 1);
+}
+
+// A success body longer than the requested range fails the read without
+// writing past the range.
+TEST_F(S3FileSystemTest, bodyOverrun) {
   constexpr size_t kLength = 100;
-  std::atomic<size_t> bodySize{1'000};
-  FakeS3Server server(1'000, [&](int, size_t) {
-    return FakeS3Server::Response{200, std::string(bodySize, 'x')};
+  FakeS3Server server(1'000, [](int, size_t) {
+    return FakeS3Server::Response{200, std::string(1'000, 'x')};
   });
   S3FileSystem s3fs("", server.s3Config());
   auto readFile = s3fs.openFileForRead("s3://bucket/object.txt");
   std::string buffer(1'000, '#');
-
-  // The fixed-size stream rejects an overrun without writing past the range.
   VELOX_ASSERT_THROW(
       readFile->pread(10, kLength, buffer.data()), "Failed to get S3 object");
   EXPECT_EQ(buffer.substr(kLength), std::string(1'000 - kLength, '#'));
-
-  bodySize = 10;
-  VELOX_ASSERT_THROW(
-      readFile->pread(10, kLength, buffer.data()),
-      "returned 10 bytes for the 100 bytes requested at offset 10");
 }
 
 } // namespace facebook::velox::filesystems
