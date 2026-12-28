@@ -563,7 +563,8 @@ class FakeS3Server {
           response.body.size());
       body = std::move(response.body);
     }
-    const auto wire = fmt::format("{}\r\nConnection: close\r\n\r\n{}", head, body);
+    const auto wire =
+        fmt::format("{}\r\nConnection: close\r\n\r\n{}", head, body);
 #ifdef SO_NOSIGPIPE
     // macOS has no MSG_NOSIGNAL.
     const int one = 1;
